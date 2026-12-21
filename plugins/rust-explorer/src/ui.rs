@@ -32,6 +32,7 @@ const RELOAD: i32 = 4;
 const SEARCH: i32 = 5;
 const VIEW: i32 = 6;
 const PLUS: i32 = 7;
+const MERGE: i32 = 12;
 const MORE: i32 = 8; // the folder menu
 const NEW: i32 = 9; // the New button with its drop-down
 const SCOPE: i32 = 20; // search scope chip inside the address pill
@@ -313,11 +314,11 @@ fn style_list_with_font(list: HWND, body: isize) {
     }
 }
 
-pub const ROW_H: i32 = 36;
-pub const DETAILS_ROW_H: i32 = 40; // details row pitch: the row card plus its top and bottom margins
+pub const ROW_H: i32 = 24;
+pub const DETAILS_ROW_H: i32 = 24; // compact details row pitch like standard Windows Explorer
 const CARD_X: i32 = 6; // inset of a details row card from the left edge and from the last column
-const CARD_TOP: i32 = 6; // margin above each details row card, also under the header
-const CARD_BOTTOM: i32 = 2; // margin below each details row card (8 px between two cards)
+const CARD_TOP: i32 = 1; // margin above each details row card, also under the header
+const CARD_BOTTOM: i32 = 1; // margin below each details row card (2 px between two cards)
 const GRID_GAP_X: i32 = 12; // extra margin between thumbnail grid cells
 const GRID_GAP_Y: i32 = 6; // extra margin between thumbnail grid rows
 const GRID_CARD_X: i32 = 6; // margin between a grid item card and its cell side
@@ -1621,7 +1622,7 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
 
 // ---------- layout and hit testing ----------
 
-struct Layout { tabs: Vec<RECT>, close: Vec<RECT>, plus: RECT, back: RECT, fwd: RECT, up: RECT, reload: RECT, new: RECT, pill: RECT, search: RECT, view: RECT, side: RECT, more: RECT, cmds: Vec<RECT> }
+struct Layout { tabs: Vec<RECT>, close: Vec<RECT>, plus: RECT, merge: RECT, back: RECT, fwd: RECT, up: RECT, reload: RECT, new: RECT, pill: RECT, search: RECT, view: RECT, side: RECT, more: RECT, cmds: Vec<RECT> }
 
 fn rc(l: i32, t: i32, r: i32, b: i32) -> RECT { RECT { left: l, top: t, right: r, bottom: b } }
 
@@ -1654,6 +1655,7 @@ fn layout(cw: i32, n: usize) -> Layout {
     let close = tabs.iter().map(|t| rc(t.right - sc(26), (t.top + t.bottom) / 2 - sc(10), t.right - sc(6), (t.top + t.bottom) / 2 + sc(10))).collect();
     let px = tabs.last().map_or(sc(12), |t| t.right + sc(4));
     let plus = rc(px, ty0 + sc(2), px + sc(26), ty1 - sc(2));
+    let merge = rc(plus.right + sc(4), ty0 + sc(2), plus.right + sc(30), ty1 - sc(2));
     let (by0, by1, bs) = (sc(44), sc(80), sc(36));
     let btn = |i: i32| rc(sc(12) + i * (bs + sc(4)), by0, sc(12) + i * (bs + sc(4)) + bs, by1);
     // the right-hand buttons: the details pane toggle sits between View and the folder menu, so the address pill
@@ -1671,7 +1673,7 @@ fn layout(cw: i32, n: usize) -> Layout {
         (0..5).map(|i| { let l = start + i * (bs + sc(4)); rc(l, by0, l + bs, by1) }).collect()
     } else { vec![] };
     let pill = rc(cmds.last().map_or(start, |r| r.right + sc(8)), by0, search.left - sc(8), by1);
-    Layout { tabs, close, plus, back: btn(0), fwd: btn(1), up: btn(2), reload, new, pill, search, view, side, more, cmds }
+    Layout { tabs, close, plus, merge, back: btn(0), fwd: btn(1), up: btn(2), reload, new, pill, search, view, side, more, cmds }
 }
 
 fn inside(r: &RECT, x: i32, y: i32) -> bool { x >= r.left && x < r.right && y >= r.top && y < r.bottom }
@@ -1687,7 +1689,7 @@ pub unsafe fn tab_at(chrome: HWND, x: i32, y: i32) -> Option<usize> {
 fn hit(l: &Layout, x: i32, y: i32) -> i32 {
     for (i, c) in l.close.iter().enumerate() { if inside(c, x, y) && l.tabs.len() > 1 { return CLOSE + i as i32; } }
     for (i, t) in l.tabs.iter().enumerate() { if inside(t, x, y) { return TAB + i as i32; } }
-    for (k, r) in [(BACK, &l.back), (FWD, &l.fwd), (UP, &l.up), (RELOAD, &l.reload), (NEW, &l.new), (SEARCH, &l.search), (VIEW, &l.view), (SIDE, &l.side), (MORE, &l.more), (PLUS, &l.plus)] {
+    for (k, r) in [(BACK, &l.back), (FWD, &l.fwd), (UP, &l.up), (RELOAD, &l.reload), (NEW, &l.new), (SEARCH, &l.search), (VIEW, &l.view), (SIDE, &l.side), (MORE, &l.more), (PLUS, &l.plus), (MERGE, &l.merge)] {
         if inside(r, x, y) { return k; }
     }
     for (i, r) in l.cmds.iter().enumerate() { if inside(r, x, y) { return CMD + i as i32; } }
@@ -1812,24 +1814,60 @@ unsafe fn paint_chrome(hwnd: HWND) {
     let of = SelectObject(dc, f_txt);
 
     // tabs
-    for (i, t) in l.tabs.iter().enumerate() {
+    let drag_state = TAB_DRAG.get();
+    let draw_tab = |i: usize, t: RECT, is_dragged: bool| {
         let on = i == active;
         let (th, ta) = (hv(TAB + i as i32, hot == TAB + i as i32 || hot == CLOSE + i as i32), hv(1000 + i as i32, on));
         let p = press_t(TAB + i as i32);
-        fill(dc, *t, mix(mix(mix(pal().bg, pal().hover, th), pal().active, ta), pal().accent, 0.35 * p), sc(8));
-        if ta > 0.01 { fill(dc, rc(t.left + (t.right - t.left) / 2 - sc(12), t.bottom - sc(3), t.left + (t.right - t.left) / 2 + sc(12), t.bottom), mix(pal().active, pal().accent, ta), sc(3)); }
+        let mut tr = t;
+        if is_dragged {
+            if let Some((_, grab_off, cx)) = drag_state {
+                let w = t.right - t.left;
+                let max_l = (l.plus.left - sc(4) - w).max(sc(12));
+                tr.left = (cx - grab_off).clamp(sc(12), max_l);
+                tr.right = tr.left + w;
+            }
+        } else {
+            let off = TAB_SLIDE.with(|m| *m.borrow().get(&i).unwrap_or(&0.0));
+            if off.abs() > 0.5 {
+                tr.left += off as i32;
+                tr.right += off as i32;
+            }
+        }
+        let bg_col = if is_dragged {
+            mix(pal().active, pal().accent, 0.25)
+        } else {
+            mix(mix(mix(pal().bg, pal().hover, th), pal().active, ta), pal().accent, 0.35 * p)
+        };
+        fill(dc, tr, bg_col, sc(8));
+        if ta > 0.01 || is_dragged {
+            fill(dc, rc(tr.left + (tr.right - tr.left) / 2 - sc(12), tr.bottom - sc(3), tr.left + (tr.right - tr.left) / 2 + sc(12), tr.bottom), mix(pal().active, pal().accent, if is_dragged { 1.0 } else { ta }), sc(3));
+        }
         SelectObject(dc, f_txt);
-        text(dc, &labels[i], rc(t.left + sc(14), t.top, t.right - sc(if labels.len() > 1 { 30 } else { 10 }), t.bottom), mix(pal().dim, pal().text, ta.max(th)), DT_LEFT);
-        if labels.len() > 1 && (on || th > 0.05) {
+        text(dc, &labels[i], rc(tr.left + sc(14), tr.top, tr.right - sc(if labels.len() > 1 { 30 } else { 10 }), tr.bottom), mix(pal().dim, pal().text, if is_dragged { 1.0 } else { ta.max(th) }), DT_LEFT);
+        if !is_dragged && labels.len() > 1 && (on || th > 0.05) {
             let c = l.close[i];
             glow(dc, CLOSE + i as i32, c, mix(pal().bg, pal().active, ta), pal().hover, sc(6), hot == CLOSE + i as i32);
             SelectObject(dc, f_small);
             text(dc, "\u{E711}", c, mix(pal().dim, pal().text, if hot == CLOSE + i as i32 { 1.0 } else { 0.4 }), DT_CENTER);
         }
+    };
+    let dragged_idx = drag_state.map(|(idx, _, _)| idx);
+    for (i, t) in l.tabs.iter().enumerate() {
+        if dragged_idx != Some(i) {
+            draw_tab(i, *t, false);
+        }
+    }
+    if let Some(di) = dragged_idx {
+        if let Some(t) = l.tabs.get(di) {
+            draw_tab(di, *t, true);
+        }
     }
     glow(dc, PLUS, l.plus, pal().bg, pal().hover, sc(6), hot == PLUS);
     SelectObject(dc, f_small);
     text(dc, "\u{E710}", l.plus, pal().dim, DT_CENTER);
+    glow(dc, MERGE, l.merge, pal().bg, pal().hover, sc(6), hot == MERGE);
+    text(dc, "\u{E8A7}", l.merge, pal().dim, DT_CENTER);
 
     // toolbar buttons
     SelectObject(dc, f_glyph);
@@ -2050,6 +2088,7 @@ fn tip_text(k: i32) -> &'static str {
         SCOPE => t!("Область поиска (нажмите для смены)", "Search scope (click to switch)", ja: "検索範囲（クリックして切替）", pt: "Escopo da pesquisa (clique para alternar)", zh: "搜索范围（点击切换）", es: "Ámbito de búsqueda (clic para cambiar)", de: "Suchbereich (Klick zum Wechseln)", fr: "Portée de recherche (cliquer pour changer)", tr: "Arama kapsamı (değiştirmek için tıkla)", tw: "搜尋範圍（點擊切換）", ko: "검색 범위 (클릭하여 전환)"),
         SIDE => t!("Панель сведений", "Details pane", ja: "詳細ウィンドウ", pt: "Painel de detalhes", zh: "详细信息窗格", es: "Panel de detalles", de: "Detailbereich", fr: "Volet Détails", tr: "Ayrıntılar bölmesi", tw: "詳細資料窗格", ko: "세부 정보 창"),
         PLUS => t!("Новая вкладка", "New tab", ja: "新しいタブ", pt: "Nova guia", zh: "新建标签页", es: "Nueva pestaña", de: "Neuer Tab", fr: "Nouvel onglet", tr: "Yeni sekme", tw: "新增分頁"),
+        MERGE => "Merge all windows",
         k if (CMD..CMD + 5).contains(&k) => [
             t!("Вырезать", "Cut", ja: "切り取り", pt: "Recortar", zh: "剪切", es: "Cortar", de: "Ausschneiden", fr: "Couper"),
             t!("Копировать", "Copy", ja: "コピー", pt: "Copiar", zh: "复制", es: "Copiar", de: "Kopieren", fr: "Copier", tr: "Kopyala", tw: "複製"),
@@ -2065,7 +2104,7 @@ fn tip_text(k: i32) -> &'static str {
 fn key_rect(l: &Layout, k: i32) -> Option<RECT> {
     match k {
         BACK => Some(l.back), FWD => Some(l.fwd), UP => Some(l.up), RELOAD => Some(l.reload), NEW => Some(l.new),
-        SEARCH => Some(l.search), VIEW => Some(l.view), SIDE => Some(l.side), MORE => Some(l.more), PLUS => Some(l.plus),
+        SEARCH => Some(l.search), VIEW => Some(l.view), SIDE => Some(l.side), MORE => Some(l.more), PLUS => Some(l.plus), MERGE => Some(l.merge),
         SCOPE => { let r = SCOPE_RECT.get(); (r.right > r.left).then_some(r) }
         k if (CMD..CMD + 5).contains(&k) => l.cmds.get((k - CMD) as usize).copied(),
         _ => None,
@@ -2160,6 +2199,109 @@ pub unsafe fn dismiss_tip() {
 
 // ---------- chrome window ----------
 
+thread_local! {
+    /// Active tab reorder drag: (current_tab_index, grab_offset_from_tab_left, current_x).
+    static TAB_DRAG: Cell<Option<(usize, i32, i32)>> = const { Cell::new(None) };
+    /// Smooth visual offset for each tab index (in pixels) while snapping.
+    static TAB_SLIDE: RefCell<std::collections::HashMap<usize, f32>> = RefCell::new(std::collections::HashMap::new());
+    /// Floating translucent drag overlay window showing the dragged tab name.
+    static DRAG_GHOST: Cell<isize> = const { Cell::new(0) };
+}
+
+unsafe fn show_drag_ghost(title: &str, sx: i32, sy: i32) {
+    static REGISTERED: std::sync::Once = std::sync::Once::new();
+    extern "system" fn ghost_proc(hw: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        unsafe {
+            match m {
+                WM_ERASEBKGND => 1,
+                WM_PAINT => {
+                    let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                    let dc = BeginPaint(hw, &mut ps);
+                    let mut cr: RECT = std::mem::zeroed();
+                    GetClientRect(hw, &mut cr);
+                    let bg = mix(pal().active, pal().accent, 0.25);
+                    fill(dc, cr, bg, sc(8));
+                    fill(dc, rc(cr.left + (cr.right - cr.left) / 2 - sc(14), cr.bottom - sc(3), cr.left + (cr.right - cr.left) / 2 + sc(14), cr.bottom), pal().accent, sc(2));
+                    let mut buf = [0u16; 256];
+                    let len = GetWindowTextW(hw, buf.as_mut_ptr(), buf.len() as i32);
+                    let label = String::from_utf16_lossy(&buf[..len.max(0) as usize]);
+                    let f = font(13, 600, ui_face()) as HFONT;
+                    let of = SelectObject(dc, f);
+                    SetBkMode(dc, TRANSPARENT as i32);
+                    text(dc, &label, rc(cr.left + sc(12), cr.top, cr.right - sc(12), cr.bottom), pal().text, DT_LEFT);
+                    SelectObject(dc, of);
+                    DeleteObject(f);
+                    EndPaint(hw, &ps);
+                    0
+                }
+                _ => DefWindowProcW(hw, m, wp, lp),
+            }
+        }
+    }
+    let hinst = GetModuleHandleW(ptr::null());
+    let cls_name = w("RustExplorerDragGhost");
+    REGISTERED.call_once(|| {
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(ghost_proc),
+            hInstance: hinst,
+            lpszClassName: cls_name.as_ptr(),
+            ..std::mem::zeroed()
+        };
+        RegisterClassExW(&wc);
+    });
+    let cur = DRAG_GHOST.get() as HWND;
+    if !cur.is_null() {
+        SetWindowPos(cur, HWND_TOPMOST, sx + 12, sy + 12, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        return;
+    }
+    let (gw_w, gw_h) = (sc(180), sc(32));
+    let gw = CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+        cls_name.as_ptr(),
+        w(title).as_ptr(),
+        WS_POPUP,
+        sx + 12, sy + 12, gw_w, gw_h,
+        ptr::null_mut(), ptr::null_mut(), hinst, ptr::null(),
+    );
+    if !gw.is_null() {
+        let rgn = CreateRoundRectRgn(0, 0, gw_w + 1, gw_h + 1, sc(12), sc(12));
+        SetWindowRgn(gw, rgn, 1);
+        SetLayeredWindowAttributes(gw, 0, 220, LWA_ALPHA);
+        ShowWindow(gw, SW_SHOWNOACTIVATE);
+        DRAG_GHOST.set(gw as isize);
+    }
+}
+
+unsafe fn hide_drag_ghost() {
+    let cur = DRAG_GHOST.replace(0) as HWND;
+    if !cur.is_null() {
+        DestroyWindow(cur);
+    }
+}
+
+unsafe fn merge_all_windows(my_root: HWND) {
+    use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
+    extern "system" fn enum_cb(hw: HWND, lp: LPARAM) -> i32 {
+        unsafe {
+            let my_root = lp as HWND;
+            if hw == my_root || IsWindowVisible(hw) == 0 { return 1; }
+            let mut cls = [0u16; 64];
+            if GetClassNameW(hw, cls.as_mut_ptr(), cls.len() as i32) > 0 && wstr(cls.as_ptr()) == "RustExplorer" {
+                let cds = COPYDATASTRUCT {
+                    dwData: MERGE_MAGIC,
+                    cbData: 0,
+                    lpData: ptr::null_mut(),
+                };
+                let mut r = 0usize;
+                SendMessageTimeoutW(hw, WM_COPYDATA, my_root as usize, &cds as *const _ as isize, SMTO_ABORTIFHUNG, 2000, &mut r);
+            }
+            1
+        }
+    }
+    EnumWindows(Some(enum_cb), my_root as isize);
+}
+
 pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let (x, y) = ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
     let layout_now = || {
@@ -2171,16 +2313,147 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         WM_PAINT => paint_chrome(h),
         WM_ERASEBKGND => return 1,
         WM_SIZE => { hide_tip(h); place_edit(h); InvalidateRect(h, ptr::null(), 0); } // the pill and the tabs re-flow: repaint it all
-        WM_TIMER if wp == 4 => { InvalidateRect(h, ptr::null(), 0); }
+        WM_TIMER if wp == 4 => {
+            let mut animating = false;
+            TAB_SLIDE.with(|m| {
+                let mut map = m.borrow_mut();
+                map.retain(|_, v| {
+                    *v *= 0.72;
+                    if v.abs() > 0.5 { animating = true; true } else { false }
+                });
+            });
+            if !animating {
+                KillTimer(h, 4);
+            }
+            InvalidateRect(h, ptr::null(), 0);
+        }
         WM_TIMER if wp == TIP_TIMER => { KillTimer(h, TIP_TIMER); show_tip(h, HOT.get()); }
         WM_MOUSEMOVE => {
             let l = layout_now();
+            if let Some((from, grab_off, _)) = TAB_DRAG.get() {
+                let mut new_from = from;
+                if let Some(ft) = l.tabs.get(from) {
+                    let w = ft.right - ft.left;
+                    let dragged_center = (x - grab_off) + w / 2;
+                    if let Some(to) = l.tabs.iter().position(|t| dragged_center >= t.left && dragged_center < t.right) {
+                        if to != from {
+                            let step = (l.tabs[from].left - l.tabs[to].left) as f32;
+                            ST.with(|c| {
+                                if let Ok(mut st) = c.try_borrow_mut() {
+                                    if from < st.tabs.len() && to < st.tabs.len() {
+                                        let item = st.tabs.remove(from);
+                                        st.tabs.insert(to, item);
+                                        st.active = if st.active == from {
+                                            to
+                                        } else if from < st.active && to >= st.active {
+                                            st.active - 1
+                                        } else if from > st.active && to <= st.active {
+                                            st.active + 1
+                                        } else {
+                                            st.active
+                                        };
+                                    }
+                                }
+                            });
+                            // Start the displaced tab at the old slot and smoothly slide it to 0
+                            TAB_SLIDE.with(|m| {
+                                m.borrow_mut().insert(from, -step);
+                            });
+                            new_from = to;
+                        }
+                    }
+                }
+                TAB_DRAG.set(Some((new_from, grab_off, x)));
+                let mut spt: POINT = std::mem::zeroed();
+                GetCursorPos(&mut spt);
+                let gtitle = ST.with(|c| {
+                    c.try_borrow().ok().and_then(|st| st.tabs.get(new_from).map(|t| label(&t.dir))).unwrap_or_default()
+                });
+                if !gtitle.is_empty() {
+                    show_drag_ghost(&gtitle, spt.x, spt.y);
+                }
+                // Decay slide offsets smoothly
+                let mut animating = false;
+                TAB_SLIDE.with(|m| {
+                    let mut map = m.borrow_mut();
+                    map.retain(|_, v| {
+                        *v *= 0.72;
+                        if v.abs() > 0.5 { animating = true; true } else { false }
+                    });
+                });
+                if animating {
+                    SetTimer(h, 4, 16, None);
+                }
+                InvalidateRect(h, ptr::null(), 0);
+                return 0;
+            }
             let k = match hit(&l, x, y) { NONE => crumb_at(x, y).map_or(NONE, |i| CRUMB + i as i32), k => k };
             let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
             TrackMouseEvent(&mut tme);
             if HOT.replace(k) != k {
                 hide_tip(h);
                 if key_rect(&l, k).is_some() && !tip_text(k).is_empty() { SetTimer(h, TIP_TIMER, TIP_DELAY, None); }
+                InvalidateRect(h, ptr::null(), 0);
+            }
+        }
+        WM_LBUTTONUP => {
+            if let Some((from, _, _)) = TAB_DRAG.take() {
+                hide_drag_ghost();
+                ReleaseCapture();
+                let mut cr: RECT = std::mem::zeroed();
+                GetClientRect(h, &mut cr);
+                let out_y = y < -sc(12) || y > sc(48);
+                if out_y {
+                    let tab_dir = ST.with(|c| {
+                        c.try_borrow().ok().and_then(|st| st.tabs.get(from).map(|t| t.dir.clone()))
+                    });
+                    if let Some(dir) = tab_dir {
+                        let mut pt: POINT = std::mem::zeroed();
+                        GetCursorPos(&mut pt);
+                        let target_raw = WindowFromPoint(pt);
+                        let my_root = GetParent(h);
+                        let target_root = if !target_raw.is_null() { GetAncestor(target_raw, GA_ROOT) } else { ptr::null_mut() };
+                        let mut cls = [0u16; 64];
+                        let is_other_explorer = !target_root.is_null()
+                            && target_root != my_root
+                            && GetClassNameW(target_root, cls.as_mut_ptr(), cls.len() as i32) > 0
+                            && wstr(cls.as_ptr()) == "RustExplorer";
+                        let tab_count = ST.with(|c| c.try_borrow().map_or(1, |s| s.tabs.len()));
+                        if is_other_explorer {
+                            use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
+                            let dir_s = if this_pc(&dir) || sh::is_portable(&dir) { dir } else { std::path::absolute(&dir).unwrap_or(dir) };
+                            let text = w(&format!("{}\0", dir_s.display()));
+                            let cds = COPYDATASTRUCT {
+                                dwData: TAB_MAGIC,
+                                cbData: (text.len() * 2) as u32,
+                                lpData: text.as_ptr() as *mut _,
+                            };
+                            let mut r = 0usize;
+                            if SendMessageTimeoutW(target_root, WM_COPYDATA, 0, &cds as *const _ as isize, SMTO_ABORTIFHUNG, 2000, &mut r) != 0 && r == 1 {
+                                if tab_count > 1 {
+                                    PostMessageW(my_root, WM_UI, 2, from as isize);
+                                } else {
+                                    PostMessageW(my_root, WM_CLOSE, 0, 0);
+                                }
+                            }
+                        } else if tab_count > 1 {
+                            if let Ok(exe) = std::env::current_exe() {
+                                let _ = std::process::Command::new(exe)
+                                    .arg("--new-window")
+                                    .arg(&dir)
+                                    .spawn();
+                                PostMessageW(my_root, WM_UI, 2, from as isize);
+                            }
+                        }
+                    }
+                }
+                InvalidateRect(h, ptr::null(), 0);
+                return 0;
+            }
+        }
+        WM_CAPTURECHANGED => {
+            if TAB_DRAG.take().is_some() {
+                hide_drag_ghost();
                 InvalidateRect(h, ptr::null(), 0);
             }
         }
@@ -2212,6 +2485,16 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             }
             PRESS.set((k, now()));
             InvalidateRect(h, ptr::null(), 0);
+            if m == WM_LBUTTONDOWN && (TAB..CLOSE).contains(&k) {
+                let ti = (k - TAB) as usize;
+                let grab_off = l.tabs.get(ti).map_or(0, |t| x - t.left);
+                TAB_DRAG.set(Some((ti, grab_off, x)));
+                SetCapture(h);
+            }
+            if k == MERGE {
+                merge_all_windows(GetParent(h));
+                return 0;
+            }
             let (act, idx) = match k {
                 k if (CMD..CMD + 5).contains(&k) => (k as usize - CMD as usize + 10, 0), NEW => (24, 0), BACK => (4, 0), FWD => (5, 0), UP => (6, 0), RELOAD => (7, 0), SEARCH => (9, 0), VIEW => (8, 0), MORE => (23, 0), SCOPE => (25, 0), SIDE => (26, 0), PLUS => (3, 0),
                 k if k >= CLOSE => (2, (k - CLOSE) as isize),
@@ -2819,7 +3102,20 @@ pub unsafe extern "system" fn nav_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
         WM_PAINT => paint_nav(h),
         WM_ERASEBKGND => return 1,
         WM_DESTROY => stop_nav_anim(h),
-        WM_TIMER if wp == 4 => { InvalidateRect(h, ptr::null(), 0); }
+        WM_TIMER if wp == 4 => {
+            let mut animating = false;
+            TAB_SLIDE.with(|m| {
+                let mut map = m.borrow_mut();
+                map.retain(|_, v| {
+                    *v *= 0.72;
+                    if v.abs() > 0.5 { animating = true; true } else { false }
+                });
+            });
+            if !animating {
+                KillTimer(h, 4);
+            }
+            InvalidateRect(h, ptr::null(), 0);
+        }
         WM_TIMER if wp == 5 => step_nav_anim(h),
         WM_SETCURSOR => {
             if (lp & 0xFFFF) as u32 == HTCLIENT {

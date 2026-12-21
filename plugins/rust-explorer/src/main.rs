@@ -172,6 +172,7 @@ const WM_RETRY: u32 = WM_APP + 11; // a rename refused for bad characters: expla
 const WM_RENAMED: u32 = WM_APP + 13; // rename finished: wp = Box<(row, name)>: show the new name where the row stands
 const WM_SEARCH: u32 = WM_APP + 14; // background local/network search worker -> UI: wp = Box<finding::SearchStep>
 const TAB_MAGIC: usize = 0x5258_5441; // WM_COPYDATA's dwData for it
+const MERGE_MAGIC: usize = 0x5258_4D47; // WM_COPYDATA's dwData to merge all tabs into wp (target HWND) and close
 const WM_JOB: u32 = WM_APP + 5; // jobs.rs worker finished: wp = Box<jobs::JobDone> (the error and optional undo record)
 const WM_LABEL_FULL: u32 = WM_APP + 40; // rename box in the thumbnail view: lp = Box<(Vec<u16>, usize)> whole name + stem length
 const WM_NET: u32 = WM_APP + 41; // network share login worker -> UI: wp = Box<(path, reached)> (#23)
@@ -551,6 +552,9 @@ mod sh {
                 drop_onto_folder(h, data, &dest)?;
                 return Ok(true);
             }
+            if !can_paste() {
+                return Ok(false);
+            }
             Err(DV_E_FORMATETC.into())
         }
     }
@@ -777,15 +781,67 @@ mod sh {
     /// Puts `paths` on the system clipboard like Explorer: the shell's own data object plus the "Preferred DropEffect"
     /// marker (copy or cut), so Ctrl+V works in a real Explorer window and in other file managers.
     pub fn clip_set(h: *mut c_void, paths: &[PathBuf], cut: bool) -> Result<()> {
+        use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+        if paths.is_empty() { return Ok(()); }
+        let mut wide: Vec<u16> = Vec::new();
+        for p in paths {
+            wide.extend(p.as_os_str().to_string_lossy().encode_utf16());
+            wide.push(0);
+        }
+        wide.push(0);
+        let drop_header = std::mem::size_of::<DROPFILES>();
+        let hdrop_bytes = drop_header + wide.len() * 2;
         unsafe {
-            let data: IDataObject = ui(HWND(h), paths)?;
-            let fmt = FORMATETC { cfFormat: RegisterClipboardFormatW(w!("Preferred DropEffect")) as u16, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
-            let hg = GlobalAlloc(GMEM_MOVEABLE, 4)?;
-            *(GlobalLock(hg) as *mut u32) = if cut { DROPEFFECT_MOVE.0 } else { DROPEFFECT_COPY.0 };
-            let _ = GlobalUnlock(hg);
-            let med = STGMEDIUM { tymed: TYMED_HGLOBAL.0 as u32, u: STGMEDIUM_0 { hGlobal: hg }, pUnkForRelease: std::mem::ManuallyDrop::new(None) };
-            data.SetData(&fmt, &med, true)?; // the data object owns the memory from here
-            OleSetClipboard(&data)
+            let mut opened = false;
+            let mut last_err = None;
+            for _ in 0..5 {
+                match OpenClipboard(Some(HWND(h))) {
+                    Ok(()) => { opened = true; break; }
+                    Err(e) => {
+                        last_err = Some(e);
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                }
+            }
+            if !opened {
+                return Err(last_err.unwrap());
+            }
+            let put = (|| {
+                EmptyClipboard()?;
+                let hg_drop = GlobalAlloc(GMEM_MOVEABLE, hdrop_bytes)?;
+                let base = GlobalLock(hg_drop) as *mut u8;
+                if base.is_null() {
+                    let _ = GlobalFree(Some(hg_drop));
+                    return Err(Error::from_thread());
+                }
+                let mut df: DROPFILES = std::mem::zeroed();
+                df.pFiles = drop_header as u32;
+                df.fWide = TRUE;
+                std::ptr::write_unaligned(base as *mut DROPFILES, df);
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), base.add(drop_header) as *mut u16, wide.len());
+                let _ = GlobalUnlock(hg_drop);
+                if let Err(e) = SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(hg_drop.0))) {
+                    let _ = GlobalFree(Some(hg_drop));
+                    return Err(e);
+                }
+
+                let cf_effect = RegisterClipboardFormatW(w!("Preferred DropEffect"));
+                let hg_eff = GlobalAlloc(GMEM_MOVEABLE, 4)?;
+                let eff_ptr = GlobalLock(hg_eff) as *mut u32;
+                if eff_ptr.is_null() {
+                    let _ = GlobalFree(Some(hg_eff));
+                    return Err(Error::from_thread());
+                }
+                *eff_ptr = if cut { DROPEFFECT_MOVE.0 } else { DROPEFFECT_COPY.0 };
+                let _ = GlobalUnlock(hg_eff);
+                if let Err(e) = SetClipboardData(cf_effect, Some(HANDLE(hg_eff.0))) {
+                    let _ = GlobalFree(Some(hg_eff));
+                    return Err(e);
+                }
+                Ok(())
+            })();
+            let _ = CloseClipboard();
+            put
         }
     }
 
@@ -797,6 +853,10 @@ mod sh {
         unsafe {
             let fmt = FORMATETC { cfFormat: RegisterClipboardFormatW(w!("Preferred DropEffect")) as u16, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
             let mut m = o.GetData(&fmt).ok()?;
+            if m.tymed != TYMED_HGLOBAL.0 as u32 {
+                ReleaseStgMedium(&mut m);
+                return None;
+            }
             let p = GlobalLock(m.u.hGlobal) as *const u32;
             let v = (!p.is_null()).then(|| *p);
             let _ = GlobalUnlock(m.u.hGlobal);
@@ -833,13 +893,34 @@ mod sh {
         use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
         let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
         unsafe {
-            OpenClipboard(Some(HWND(h)))?;
+            let mut opened = false;
+            let mut last_err = None;
+            for _ in 0..5 {
+                match OpenClipboard(Some(HWND(h))) {
+                    Ok(()) => { opened = true; break; }
+                    Err(e) => {
+                        last_err = Some(e);
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                }
+            }
+            if !opened {
+                return Err(last_err.unwrap());
+            }
             let put = (|| {
                 EmptyClipboard()?;
                 let hg = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2)?;
-                std::ptr::copy_nonoverlapping(wide.as_ptr(), GlobalLock(hg) as *mut u16, wide.len());
+                let p = GlobalLock(hg) as *mut u16;
+                if p.is_null() {
+                    let _ = GlobalFree(Some(hg));
+                    return Err(Error::from_thread());
+                }
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), p, wide.len());
                 let _ = GlobalUnlock(hg);
-                SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(hg.0)))?; // the clipboard owns the memory from here
+                if let Err(e) = SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(hg.0))) {
+                    let _ = GlobalFree(Some(hg));
+                    return Err(e);
+                }
                 Ok(())
             })();
             let _ = CloseClipboard();
@@ -2586,6 +2667,27 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             WM_PAINT if !desk() => { ui::paint_status(h); 0 }
             WM_COPYDATA if !desk() => {
                 let c = &*(lp as *const windows_sys::Win32::System::DataExchange::COPYDATASTRUCT);
+                if c.dwData == MERGE_MAGIC {
+                    let target = wp as HWND;
+                    if !target.is_null() && target != h {
+                        let dirs: Vec<PathBuf> = ST.with(|st| {
+                            st.try_borrow().map(|s| s.tabs.iter().map(|t| t.dir.clone()).collect()).unwrap_or_default()
+                        });
+                        for dir in dirs {
+                            let dir_s = if this_pc(&dir) || sh::is_portable(&dir) { dir } else { std::path::absolute(&dir).unwrap_or(dir) };
+                            let text = w(&format!("{}\0", dir_s.display()));
+                            let cds = windows_sys::Win32::System::DataExchange::COPYDATASTRUCT {
+                                dwData: TAB_MAGIC,
+                                cbData: (text.len() * 2) as u32,
+                                lpData: text.as_ptr() as *mut _,
+                            };
+                            let mut r = 0usize;
+                            SendMessageTimeoutW(target, WM_COPYDATA, 0, &cds as *const _ as isize, SMTO_ABORTIFHUNG, 2000, &mut r);
+                        }
+                        PostMessageW(h, WM_CLOSE, 0, 0);
+                    }
+                    return 1;
+                }
                 if c.dwData != TAB_MAGIC || c.lpData.is_null() { return 0; }
                 let s: Vec<u16> = std::slice::from_raw_parts(c.lpData as *const u8, c.cbData as usize).as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
                 // later: a slow folder must not hold up the sender

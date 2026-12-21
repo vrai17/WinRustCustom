@@ -97,6 +97,7 @@ pub(super) fn parse_tab(s: &str) -> Option<(PathBuf, Option<String>)> {
 
 /// Hands this start's folder to the open window as a new tab; false = there is none, or it does not answer.
 pub(super) fn give_to_open_window() -> bool {
+    if std::env::args().any(|a| a == "--new-window") { return false; }
     use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
     let (dir, name) = window_target();
     let dir = if this_pc(&dir) || sh::is_portable(&dir) { dir } else { std::path::absolute(&dir).unwrap_or(dir) };
