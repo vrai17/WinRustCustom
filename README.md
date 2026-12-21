@@ -1,6 +1,51 @@
 <p align="center"><img src="assets/logo.svg" alt="WinRust" width="120"></p>
 
-<h1 align="center">WinRust</h1>
+<h1 align="center">WinRustCustom</h1>
+
+<p align="center"><b>Custom fork of <a href="https://github.com/The-Rustceeans/WinRust">The-Rustceeans/WinRust</a></b> with clipboard stability fixes, drag-and-drop tab management, merge-all-windows, and compact Explorer-like row spacing.</p>
+
+## Customizations in This Fork
+
+All changes live in `plugins/rust-explorer/`:
+
+- **Reliable Copy / Cut / Paste (`main.rs`):**
+  - Rewrote `clip_set()` to write `CF_HDROP` and `Preferred DropEffect` directly via `OpenClipboard` (5× retry) + `EmptyClipboard` + `SetClipboardData` + `CloseClipboard`, eliminating `DV_E_FORMATETC` (*Invalid FORMATETC structure*) and `ERROR_NOT_ENOUGH_MEMORY` errors caused by shell `IDataObject::SetData`.
+  - Added null-checks on `GlobalLock()` and `GlobalFree()` cleanup on failure in `clip_set()` and `clip_text()`.
+  - Added `m.tymed == TYMED_HGLOBAL` validation in `preferred_drop_effect()`.
+  - Returned `Ok(false)` instead of `DV_E_FORMATETC` in `paste_data_object()` when `!can_paste()`.
+- **Drag-and-Drop Tab Reordering (`ui.rs`):**
+  - Drag any tab left/right to reorder tabs inside a window with 1:1 cursor tracking (`grab_offset`) and smooth slide animation (`TAB_SLIDE`).
+  - Enabled dragging even when a window has only **1 tab** so it can be moved into another WinRust Explorer window.
+- **Cross-Window Tab Join & Detach (`ui.rs`, `startup.rs`):**
+  - Drop a tab onto another WinRust Explorer window to join it via `WM_COPYDATA` (`TAB_MAGIC`) and close the source tab.
+  - Drop a tab outside any WinRust Explorer window to detach it into a fresh window (`--new-window`), while normal folder launches continue opening as a new tab in the most recently active window.
+- **Modern Floating Drag Overlay (`ui.rs`):**
+  - Added a theme-aware, rounded, translucent `RustExplorerDragGhost` popup showing the dragged tab name and accent indicator while dragging anywhere on screen.
+- **Merge All Windows (`main.rs`, `ui.rs`):**
+  - Added a **Merge all windows** button next to the `+` (New Tab) button on the tab bar. Uses `WM_COPYDATA` (`MERGE_MAGIC`) to collect tabs from all other open `RustExplorer` windows into the active window and close the source windows.
+- **Compact List Row Spacing (`ui.rs`):**
+  - Tightened file list row pitch to match standard Windows Explorer density (`ROW_H: 36 → 24`, `DETAILS_ROW_H: 40 → 24`, `CARD_TOP: 6 → 1`, `CARD_BOTTOM: 2 → 1`).
+
+### Build & Replace (`rust-explorer.exe`)
+
+```powershell
+$env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+cd plugins/rust-explorer
+cargo build --release
+```
+
+Then in **PowerShell (Administrator)**:
+
+```powershell
+Stop-Process -Name "rust-explorer" -Force -ErrorAction SilentlyContinue
+Start-Sleep -Seconds 1
+Copy-Item "target\release\rust-explorer.exe" "C:\Program Files\rust-explorer\rust-explorer.exe" -Force
+Start-Process "C:\Program Files\rust-explorer\rust-explorer.exe"
+```
+
+---
+
+<h2 align="center">Original WinRust README</h2>
 
 <p align="center"><b>Your Windows, minus the bloat.</b><br>The taskbar, File Explorer, file search and Task Manager rebuilt in Rust: native, tiny and fast.</p>
 
